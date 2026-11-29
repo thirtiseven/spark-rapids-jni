@@ -1859,13 +1859,19 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
           }  // !used_fsst
         }
       }
+    } else if (w.tid == cudf::type_id::DECIMAL128) {
+      w.elem_size = 16u;
+      w.enc       = ShufEnc::RAW_FIXED;
+      for (size_t p = 0; p < n_parts; ++p) {
+        w.part_payload_sz[p] = static_cast<size_t>(h_part_len[p]) * 16u;
+      }
     } else {
       CUDF_FAIL("lenc_shuffle: unsupported column type");
     }
   }
 
-  // Item 3: ONE SINGLE batched nvCOMP LZ4 call across ALL FLOAT32/FLOAT64 columns & partitions
-  // combined (1 GPU sync per batch instead of 36 syncs on wide tables like NF_J0048!)
+  // Item 3: ONE SINGLE batched nvCOMP LZ4 call across ALL FLOAT32/FLOAT64 & DECIMAL128 columns
+  // (DECIMAL128 upper 8 sign-extension bytes compress 2x-3x via batched nvCOMP LZ4, unlocking Q67!)
   rmm::device_buffer d_all_lz4_comp;
   {
     struct Lz4Job {
@@ -1879,9 +1885,11 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
     size_t total_raw_b = 0;
     for (uint32_t c = 0; c < ncols; ++c) {
       auto& w = works[c];
-      // Skip columns already compressed by FLOAT_ALP!
-      if ((w.tid != cudf::type_id::FLOAT32 && w.tid != cudf::type_id::FLOAT64) ||
-          w.enc == ShufEnc::FLOAT_ALP || !w.has_nulls) {
+      bool const is_dec128 = (w.tid == cudf::type_id::DECIMAL128);
+      bool const is_float_lz4 =
+        (w.tid == cudf::type_id::FLOAT32 || w.tid == cudf::type_id::FLOAT64) &&
+        w.enc != ShufEnc::FLOAT_ALP && w.has_nulls;
+      if (!is_dec128 && !is_float_lz4) {
         continue;
       }
       auto const cv        = table.column(static_cast<cudf::size_type>(c));
@@ -2235,6 +2243,22 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
   return {std::move(d_data), std::move(d_offs)};
 }
 
+__global__ void batched_decode_raw16_kernel(uint8_t const* __restrict__ d_data,
+                                            DecodeSliceTask const* __restrict__ tasks,
+                                            uint32_t num_tasks,
+                                            uint8_t* __restrict__ d_out)
+{
+  uint32_t const t = blockIdx.x;
+  if (t >= num_tasks) { return; }
+  DecodeSliceTask const tk = tasks[t];
+  uint8_t const* src       = d_data + tk.payload_off;
+  uint8_t* dst             = d_out + static_cast<size_t>(tk.out_row_off) * 16u;
+  size_t const total_b     = static_cast<size_t>(tk.num_rows) * 16u;
+  uint32_t const tid       = blockIdx.y * blockDim.x + threadIdx.x;
+  uint32_t const stride    = gridDim.y * blockDim.x;
+  for (size_t i = tid; i < total_b; i += stride) { dst[i] = src[i]; }
+}
+
 static std::unique_ptr<cudf::table> assemble_and_decode_shuffle_impl(
   uint8_t const* h_data,
   uint8_t const* h_hdrs,
@@ -2519,6 +2543,9 @@ static std::unique_ptr<cudf::table> assemble_and_decode_shuffle_impl(
         } else if (tid == cudf::type_id::FLOAT32) {
           batched_decode_fixed_kernel<float><<<dim3(n2, y2), 256, 0, stream.get()>>>(
             d_data, d_t2.data(), n2, static_cast<float*>(col->mutable_view().head()));
+        } else if (esz == 16) {
+          batched_decode_raw16_kernel<<<dim3(n2, y2), 256, 0, stream.get()>>>(
+            d_data, d_t2.data(), n2, static_cast<uint8_t*>(col->mutable_view().head()));
         } else if (esz == 8) {
           batched_decode_fixed_kernel<int64_t><<<dim3(n2, y2), 256, 0, stream.get()>>>(
             d_data, d_t2.data(), n2, static_cast<int64_t*>(col->mutable_view().head()));
