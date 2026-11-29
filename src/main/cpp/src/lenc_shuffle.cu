@@ -2235,19 +2235,18 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
   return {std::move(d_data), std::move(d_offs)};
 }
 
-std::unique_ptr<cudf::table> assemble_and_decode_shuffle_from_device(
+static std::unique_ptr<cudf::table> assemble_and_decode_shuffle_impl(
   uint8_t const* h_data,
+  uint8_t const* h_hdrs,
+  size_t hdr_stride,
   uint8_t const* d_data,
-  size_t /*data_bytes*/,
   int64_t const* h_offsets,
   size_t num_tables,
   std::vector<cudf::data_type> const& col_types,
-  std::vector<uint8_t> const& /*dict_as_dictionary32*/,
   cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   uint32_t const ncols = static_cast<uint32_t>(col_types.size());
-  // Parse ALL headers directly from h_data on CPU -> ZERO D2H syncs!!
   std::vector<std::vector<DecodeSliceTask>> col_tasks(ncols);
   std::vector<uint8_t> col_any_nulls(ncols, 0);
   uint32_t total_rows = 0;
@@ -2255,7 +2254,7 @@ std::unique_ptr<cudf::table> assemble_and_decode_shuffle_from_device(
   for (size_t t = 0; t < num_tables; ++t) {
     size_t const plen = static_cast<size_t>(h_offsets[t + 1] - h_offsets[t]);
     if (plen < sizeof(LshfHeader)) { continue; }
-    uint8_t const* h_lshf = h_data + h_offsets[t];
+    uint8_t const* h_lshf = (h_data != nullptr) ? (h_data + h_offsets[t]) : (h_hdrs + t * hdr_stride);
     LshfHeader lh{};
     std::memcpy(&lh, h_lshf, sizeof(lh));
     CUDF_EXPECTS(lh.magic == kLshfMagic, "assemble_and_decode_shuffle: bad LSHF magic");
@@ -2341,8 +2340,9 @@ std::unique_ptr<cudf::table> assemble_and_decode_shuffle_from_device(
           if (tk.encoding == static_cast<uint8_t>(ShufEnc::STRING_LZ4)) { any_str_lz4 = true; break; }
         }
         if (any_str_lz4) {
-          // Copy slice starting char offsets from d_oo (1 tiny gather or full host copy of boundary offs)
+          // Copy slice starting char offsets from d_oo (and 4B uncomp_ch from d_data if h_data==nullptr!)
           std::vector<int32_t> h_slice_dst_ch(ntk, 0);
+          std::vector<int32_t> h_slice_uncomp_ch(ntk, 0);
           for (size_t i = 0; i < ntk; ++i) {
             auto const& tk = col_tasks[c][i];
             if (tk.encoding == static_cast<uint8_t>(ShufEnc::STRING_LZ4)) {
@@ -2351,6 +2351,14 @@ std::unique_ptr<cudf::table> assemble_and_decode_shuffle_from_device(
                                             sizeof(int32_t),
                                             cudaMemcpyDeviceToHost,
                                             stream.get()));
+              if (h_data == nullptr) {
+                CUDF_CUDA_TRY(cudaMemcpyAsync(
+                  &h_slice_uncomp_ch[i],
+                  d_data + tk.payload_off + static_cast<size_t>(tk.num_rows) * sizeof(int32_t),
+                  sizeof(int32_t),
+                  cudaMemcpyDeviceToHost,
+                  stream.get()));
+              }
             }
           }
           stream.sync();
@@ -2359,9 +2367,13 @@ std::unique_ptr<cudf::table> assemble_and_decode_shuffle_from_device(
             auto const& tk = col_tasks[c][i];
             if (tk.encoding == static_cast<uint8_t>(ShufEnc::STRING_LZ4)) {
               int32_t uncomp_ch = 0;
-              std::memcpy(&uncomp_ch,
-                          h_data + tk.payload_off + static_cast<size_t>(tk.num_rows) * sizeof(int32_t),
-                          sizeof(int32_t));
+              if (h_data != nullptr) {
+                std::memcpy(&uncomp_ch,
+                            h_data + tk.payload_off + static_cast<size_t>(tk.num_rows) * sizeof(int32_t),
+                            sizeof(int32_t));
+              } else {
+                uncomp_ch = h_slice_uncomp_ch[i];
+              }
               if (uncomp_ch > 0) {
                 size_t const ub = static_cast<size_t>(uncomp_ch);
                 h_ip.push_back(d_data + tk.payload_off + (tk.num_rows + 1u) * sizeof(int32_t));
@@ -2593,6 +2605,72 @@ std::unique_ptr<cudf::table> decode_cached_lshf_projected(
     selected_dtypes, {}, stream, mr);
   stream.sync();
   return tbl;
+}
+
+std::unique_ptr<cudf::table> assemble_and_decode_shuffle_from_device(
+  uint8_t const* h_data,
+  uint8_t const* d_data,
+  size_t /*data_bytes*/,
+  int64_t const* h_offsets,
+  size_t num_tables,
+  std::vector<cudf::data_type> const& col_types,
+  std::vector<uint8_t> const& /*dict_as_dictionary32*/,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  return assemble_and_decode_shuffle_impl(
+    h_data, nullptr, 0u, d_data, h_offsets, num_tables, col_types, stream, mr);
+}
+
+std::unique_ptr<cudf::table> decode_lshf_device_buffers(
+  std::vector<uint8_t const*> const& d_bufs,
+  std::vector<size_t> const& d_lens,
+  std::vector<cudf::data_type> const& col_types,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref mr)
+{
+  size_t const nbuf = d_bufs.size();
+  size_t const ncols = col_types.size();
+  size_t const hdr_stride = sizeof(LshfHeader) + ncols * sizeof(ShufColMeta);
+
+  std::vector<int64_t> h_offs(nbuf + 1u, 0);
+  for (size_t i = 0; i < nbuf; ++i) {
+    h_offs[i + 1u] = h_offs[i] + static_cast<int64_t>(d_lens[i]);
+  }
+  size_t const total_bytes = static_cast<size_t>(h_offs[nbuf]);
+  if (total_bytes == 0u || nbuf == 0u) {
+    std::vector<std::unique_ptr<cudf::column>> empty_cols;
+    for (auto const& dt : col_types) { empty_cols.push_back(cudf::make_empty_column(dt)); }
+    return std::make_unique<cudf::table>(std::move(empty_cols));
+  }
+
+  std::vector<uint8_t> h_hdrs(nbuf * hdr_stride, 0u);
+  uint8_t const* d_src_all = nullptr;
+  rmm::device_buffer d_staged(0, stream, mr);
+  if (nbuf == 1u) {
+    // Fast path: 1 buffer -> ZERO D2D staging copy! Only copy tiny ~512B header D2H!
+    d_src_all = d_bufs[0];
+    size_t const hlen = std::min(d_lens[0], hdr_stride);
+    if (hlen > 0u) {
+      CUDF_CUDA_TRY(
+        cudaMemcpyAsync(h_hdrs.data(), d_bufs[0], hlen, cudaMemcpyDeviceToHost, stream.get()));
+    }
+  } else {
+    d_staged.resize(total_bytes, stream);
+    auto* d_dst = static_cast<uint8_t*>(d_staged.data());
+    for (size_t i = 0; i < nbuf; ++i) {
+      if (d_lens[i] == 0u) { continue; }
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+        d_dst + h_offs[i], d_bufs[i], d_lens[i], cudaMemcpyDeviceToDevice, stream.get()));
+      size_t const hlen = std::min(d_lens[i], hdr_stride);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+        h_hdrs.data() + i * hdr_stride, d_bufs[i], hlen, cudaMemcpyDeviceToHost, stream.get()));
+    }
+    d_src_all = d_dst;
+  }
+  stream.sync();
+  return assemble_and_decode_shuffle_impl(
+    nullptr, h_hdrs.data(), hdr_stride, d_src_all, h_offs.data(), nbuf, col_types, stream, mr);
 }
 
 }  // namespace rapids::jni::lenc

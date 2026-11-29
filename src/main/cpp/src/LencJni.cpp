@@ -484,4 +484,39 @@ JNIEXPORT jlongArray JNICALL Java_com_nvidia_spark_rapids_jni_LencNative_runStar
   JNI_CATCH(env, nullptr);
 }
 
+JNIEXPORT jlongArray JNICALL Java_com_nvidia_spark_rapids_jni_LencNative_decodeLshfDeviceBuffersNative(
+  JNIEnv* env, jclass, jlongArray j_dev_addrs, jlongArray j_dev_lens, jintArray j_type_ids, jintArray j_scales)
+{
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    cudf::jni::native_jlongArray addrs(env, j_dev_addrs);
+    cudf::jni::native_jlongArray lens(env, j_dev_lens);
+    cudf::jni::native_jintArray tids(env, j_type_ids);
+    cudf::jni::native_jintArray scales(env, j_scales);
+    CUDF_EXPECTS(addrs.size() == lens.size(), "dev_addrs and dev_lens length mismatch");
+    CUDF_EXPECTS(tids.size() == scales.size(), "type_ids and scales length mismatch");
+    std::vector<uint8_t const*> d_bufs(static_cast<size_t>(addrs.size()));
+    std::vector<size_t> d_lens(static_cast<size_t>(lens.size()));
+    for (int i = 0; i < addrs.size(); ++i) {
+      d_bufs[static_cast<size_t>(i)] = std::bit_cast<uint8_t const*>(addrs[i]);
+      d_lens[static_cast<size_t>(i)] = static_cast<size_t>(lens[i]);
+    }
+    std::vector<cudf::data_type> col_types;
+    col_types.reserve(static_cast<size_t>(tids.size()));
+    for (int i = 0; i < tids.size(); ++i) {
+      auto tid = static_cast<cudf::type_id>(tids[i]);
+      if (tid == cudf::type_id::DECIMAL32 || tid == cudf::type_id::DECIMAL64 ||
+          tid == cudf::type_id::DECIMAL128) {
+        col_types.emplace_back(tid, scales[i]);
+      } else {
+        col_types.emplace_back(tid);
+      }
+    }
+    auto tbl = rapids::jni::lenc::decode_lshf_device_buffers(d_bufs, d_lens, col_types);
+    return cudf::jni::convert_table_for_return(env, std::move(tbl));
+  }
+  JNI_CATCH(env, nullptr);
+}
+
 }  // extern "C"

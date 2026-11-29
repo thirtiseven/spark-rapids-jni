@@ -167,4 +167,15 @@ std::unique_ptr<cudf::table> run_star_join_materialize(
   cuda::stream_ref stream           = cudf::get_default_stream(),
   rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
 
+/**
+ * Decodes and concatenates N GPU-resident LSHF compressed buffers (e.g. received via UCX
+ * cuda_ipc / RDMA) directly into one cuDF table with zero full-buffer D2H/H2D copies.
+ */
+std::unique_ptr<cudf::table> decode_lshf_device_buffers(
+  std::vector<uint8_t const*> const& d_bufs,
+  std::vector<size_t> const& d_lens,
+  std::vector<cudf::data_type> const& col_types,
+  cuda::stream_ref stream           = cudf::get_default_stream(),
+  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+
 }  // namespace rapids::jni::lenc

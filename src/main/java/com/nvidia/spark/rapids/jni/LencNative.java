@@ -275,6 +275,29 @@ public final class LencNative {
   private static native long runStarJoinCountNative(
       long factTableView, int[] probeOrds, long[] buildTableHandles, int[] extraNotNull);
 
+  /**
+   * Decodes and concatenates N GPU-resident LSHF DeviceMemoryBuffers (e.g. from UCX Shuffle)
+   * directly into one cuDF Table with zero full-buffer D2H/H2D transfers.
+   */
+  public static Table decodeLshfDeviceBuffers(DeviceMemoryBuffer[] devBufs, DType[] colTypes) {
+    long[] addrs = new long[devBufs.length];
+    long[] lens = new long[devBufs.length];
+    for (int i = 0; i < devBufs.length; i++) {
+      addrs[i] = devBufs[i].getAddress();
+      lens[i] = devBufs[i].getLength();
+    }
+    int[] tids = new int[colTypes.length];
+    int[] scales = new int[colTypes.length];
+    for (int i = 0; i < colTypes.length; i++) {
+      tids[i] = colTypes[i].getTypeId().getNativeId();
+      scales[i] = colTypes[i].getScale();
+    }
+    return new Table(decodeLshfDeviceBuffersNative(addrs, lens, tids, scales));
+  }
+
+  private static native long[] decodeLshfDeviceBuffersNative(
+      long[] devAddrs, long[] devLens, int[] typeIds, int[] scales);
+
   private static native long[] runStarJoinMaterializeNative(
       long factTableView, int rowStart, int rowEnd, int[] probeOrds, long[] buildTableHandles,
       long[] dimTableViews, int[] extraNotNull, int[] outSrcTable, int[] outSrcCol);
