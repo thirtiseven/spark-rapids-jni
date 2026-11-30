@@ -145,6 +145,45 @@ public final class WholeStageNative {
   private static final int MAX_DRIVER_PTX_CACHE = 2048;
   private static final java.util.concurrent.ConcurrentHashMap<String, byte[]> DRIVER_PTX_CACHE =
       new java.util.concurrent.ConcurrentHashMap<>();
+  private static final java.util.Set<String> DRIVER_PTX_IN_FLIGHT =
+      java.util.concurrent.ConcurrentHashMap.newKeySet();
+  private static final java.util.concurrent.ExecutorService DRIVER_PTX_PREWARM_EXEC =
+      new java.util.concurrent.ThreadPoolExecutor(
+          2, 2, 60L, java.util.concurrent.TimeUnit.SECONDS,
+          new java.util.concurrent.LinkedBlockingQueue<>(256),
+          r -> {
+            Thread t = new Thread(r, "stageir-driver-ptx-prewarm");
+            t.setDaemon(true);
+            return t;
+          },
+          new java.util.concurrent.ThreadPoolExecutor.DiscardPolicy());
+
+  public static byte[] getCachedPtx(String bodyCudaSrc, String kernelName, int preambleFlags) {
+    return DRIVER_PTX_CACHE.get(preambleFlags + ":" + kernelName + ":" + bodyCudaSrc);
+  }
+
+  public static void prewarmPtxAsync(String bodyCudaSrc, String kernelName, int preambleFlags) {
+    String key = preambleFlags + ":" + kernelName + ":" + bodyCudaSrc;
+    if (DRIVER_PTX_CACHE.containsKey(key) || DRIVER_PTX_CACHE.size() >= MAX_DRIVER_PTX_CACHE) {
+      return;
+    }
+    if (!DRIVER_PTX_IN_FLIGHT.add(key)) {
+      return;
+    }
+    DRIVER_PTX_PREWARM_EXEC.execute(() -> {
+      try {
+        if (!DRIVER_PTX_CACHE.containsKey(key) && DRIVER_PTX_CACHE.size() < MAX_DRIVER_PTX_CACHE) {
+          byte[] ptx = compileToPtxCpuOnlyNative(bodyCudaSrc, kernelName, preambleFlags, "compute_75");
+          if (ptx != null && ptx.length > 0) {
+            DRIVER_PTX_CACHE.putIfAbsent(key, ptx);
+          }
+        }
+      } catch (Throwable ignored) {
+      } finally {
+        DRIVER_PTX_IN_FLIGHT.remove(key);
+      }
+    });
+  }
 
   /**
    * Pure-CPU NVRTC compilation to arch-independent PTX (default compute_75), cached in memory on

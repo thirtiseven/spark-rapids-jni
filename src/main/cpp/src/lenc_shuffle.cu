@@ -1445,6 +1445,13 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
     }
   }
 
+  struct PendingStrGather {
+    uint32_t c;
+    rmm::device_uvector<int32_t> d_chars;
+    rmm::device_uvector<int32_t> d_starts;
+  };
+  std::vector<PendingStrGather> pending_str_gathers;
+
   for (uint32_t c = 0; c < ncols; ++c) {
     ColWork& w    = works[c];
     auto const cv = table.column(static_cast<cudf::size_type>(c));
@@ -1602,7 +1609,14 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
         }
         w.enc = ShufEnc::RAW_STRING;
         cudf::strings_column_view const scv(str_cv);
-        // Gather ONLY n_parts boundary char counts + start offsets on GPU (1.6 KiB D2H, 1 sync!)
+        // Gather ONLY n_parts boundary char counts + start offsets on GPU.
+        // In the default path (non-Bigram/FSST), defer stream.sync() until after the column loop
+        // so ALL RAW_STRING columns share ONE single table-level stream.sync()!
+        static bool const bigram_or_fsst_opt_in = []() {
+          char const* e1 = std::getenv("LENC_SHUF_BIGRAM");
+          char const* e2 = std::getenv("LENC_SHUF_FSST");
+          return (e1 != nullptr && e1[0] == '1') || (e2 != nullptr && e2[0] == '1');
+        }();
         w.h_str_base_off = 0;
         w.h_str_part_chars.assign(n_parts, 0);
         w.h_str_part_starts.assign(n_parts, 0);
@@ -1627,23 +1641,19 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
                                       n_parts * sizeof(int32_t),
                                       cudaMemcpyDeviceToHost,
                                       stream.get()));
-        stream.sync();
         size_t tot_raw_ch = 0;
-        for (size_t p = 0; p < n_parts; ++p) {
-          if (h_part_len[p] == 0) continue;
-          int32_t const nch    = w.h_str_part_chars[p];
-          w.part_payload_sz[p] = (h_part_len[p] + 1u) * sizeof(int32_t) + static_cast<size_t>(nch);
-          tot_raw_ch += static_cast<size_t>(nch);
+        if (!bigram_or_fsst_opt_in) {
+          pending_str_gathers.push_back(
+            PendingStrGather{c, std::move(d_part_chars), std::move(d_part_starts)});
+        } else {
+          stream.sync();
+          for (size_t p = 0; p < n_parts; ++p) {
+            if (h_part_len[p] == 0) continue;
+            int32_t const nch    = w.h_str_part_chars[p];
+            w.part_payload_sz[p] = (h_part_len[p] + 1u) * sizeof(int32_t) + static_cast<size_t>(nch);
+            tot_raw_ch += static_cast<size_t>(nch);
+          }
         }
-
-        // Legacy CPU-sampled Bigram / FSST are opt-in (LENC_SHUF_BIGRAM=1 / LENC_SHUF_FSST=1);
-        // by default high-cardinality RAW_STRING columns skip 3 extra stream.sync()s here and
-        // compress via ONE batched GPU nvCOMP LZ4 pass below (1.8x-3.0x UTF-8/ASCII, 0% CPU!).
-        static bool const bigram_or_fsst_opt_in = []() {
-          char const* e1 = std::getenv("LENC_SHUF_BIGRAM");
-          char const* e2 = std::getenv("LENC_SHUF_FSST");
-          return (e1 != nullptr && e1[0] == '1') || (e2 != nullptr && e2[0] == '1');
-        }();
         if (bigram_or_fsst_opt_in && tot_raw_ch >= 262144u && nrows >= 1024u) {
           int32_t base_ch = 0;
           CUDF_CUDA_TRY(cudaMemcpyAsync(
@@ -1888,6 +1898,20 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
     } else {
       CUDF_FAIL("lenc_shuffle: unsupported column type");
     }
+  }
+
+  // Single table-level stream.sync() for ALL RAW_STRING boundary gathers (collapses N_str syncs -> 1!)
+  if (!pending_str_gathers.empty()) {
+    stream.sync();
+    for (auto const& psg : pending_str_gathers) {
+      auto& w = works[psg.c];
+      for (size_t p = 0; p < n_parts; ++p) {
+        if (h_part_len[p] == 0) continue;
+        int32_t const nch    = w.h_str_part_chars[p];
+        w.part_payload_sz[p] = (h_part_len[p] + 1u) * sizeof(int32_t) + static_cast<size_t>(nch);
+      }
+    }
+    pending_str_gathers.clear();
   }
 
   // Item 3: ONE SINGLE batched nvCOMP LZ4 call across ALL FLOAT32/FLOAT64 & DECIMAL128 columns

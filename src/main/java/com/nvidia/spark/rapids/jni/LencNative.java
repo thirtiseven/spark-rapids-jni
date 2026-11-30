@@ -118,10 +118,65 @@ public final class LencNative {
     return new JitReduceProgram(compileJitReduceNative(cudaSource, kernelName));
   }
 
-  /** Pure-CPU Driver-side PTX compilation (no GPU needed). Returns null if unavailable. */
+  private static final int MAX_DRIVER_JIT_REDUCE_PTX_CACHE = 2048;
+  private static final java.util.concurrent.ConcurrentHashMap<String, byte[]> JIT_REDUCE_PTX_CACHE =
+      new java.util.concurrent.ConcurrentHashMap<>();
+  private static final java.util.Set<String> JIT_REDUCE_PTX_IN_FLIGHT =
+      java.util.concurrent.ConcurrentHashMap.newKeySet();
+  private static final java.util.concurrent.ExecutorService JIT_REDUCE_PREWARM_EXEC =
+      new java.util.concurrent.ThreadPoolExecutor(
+          2, 2, 60L, java.util.concurrent.TimeUnit.SECONDS,
+          new java.util.concurrent.LinkedBlockingQueue<>(256),
+          r -> {
+            Thread t = new Thread(r, "lenc-jitreduce-ptx-prewarm");
+            t.setDaemon(true);
+            return t;
+          },
+          new java.util.concurrent.ThreadPoolExecutor.DiscardPolicy());
+
+  public static byte[] getCachedJitReducePtx(String cudaSource, String kernelName) {
+    return JIT_REDUCE_PTX_CACHE.get(kernelName + ":" + cudaSource);
+  }
+
+  public static void prewarmJitReducePtxAsync(String cudaSource, String kernelName) {
+    String key = kernelName + ":" + cudaSource;
+    if (JIT_REDUCE_PTX_CACHE.containsKey(key) ||
+        JIT_REDUCE_PTX_CACHE.size() >= MAX_DRIVER_JIT_REDUCE_PTX_CACHE) {
+      return;
+    }
+    if (!JIT_REDUCE_PTX_IN_FLIGHT.add(key)) {
+      return;
+    }
+    JIT_REDUCE_PREWARM_EXEC.execute(() -> {
+      try {
+        if (!JIT_REDUCE_PTX_CACHE.containsKey(key) &&
+            JIT_REDUCE_PTX_CACHE.size() < MAX_DRIVER_JIT_REDUCE_PTX_CACHE) {
+          byte[] ptx = compileJitReduceToPtxCpuOnlyNative(cudaSource, kernelName, "compute_75");
+          if (ptx != null && ptx.length > 0) {
+            JIT_REDUCE_PTX_CACHE.putIfAbsent(key, ptx);
+          }
+        }
+      } catch (Throwable ignored) {
+      } finally {
+        JIT_REDUCE_PTX_IN_FLIGHT.remove(key);
+      }
+    });
+  }
+
+  /** Pure-CPU Driver-side PTX compilation with in-memory cache (no GPU needed). Returns null if unavailable. */
   public static byte[] tryCompileJitReduceToPtxCpuOnly(String cudaSource, String kernelName) {
+    String key = kernelName + ":" + cudaSource;
+    byte[] cached = JIT_REDUCE_PTX_CACHE.get(key);
+    if (cached != null) {
+      return cached;
+    }
     try {
-      return compileJitReduceToPtxCpuOnlyNative(cudaSource, kernelName, "compute_75");
+      byte[] ptx = compileJitReduceToPtxCpuOnlyNative(cudaSource, kernelName, "compute_75");
+      if (ptx != null && ptx.length > 0 &&
+          JIT_REDUCE_PTX_CACHE.size() < MAX_DRIVER_JIT_REDUCE_PTX_CACHE) {
+        JIT_REDUCE_PTX_CACHE.putIfAbsent(key, ptx);
+      }
+      return ptx;
     } catch (Throwable t) {
       return null;
     }
