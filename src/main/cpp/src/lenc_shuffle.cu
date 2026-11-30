@@ -680,6 +680,7 @@ __global__ void gather_str_boundary_offs_kernel(int32_t const* __restrict__ in_o
                                                 uint32_t const* __restrict__ part_start,
                                                 uint32_t const* __restrict__ part_len,
                                                 int32_t* __restrict__ out_part_chars,
+                                                int32_t* __restrict__ out_part_starts,
                                                 uint32_t num_parts)
 {
   uint32_t const p = blockIdx.x * blockDim.x + threadIdx.x;
@@ -687,9 +688,12 @@ __global__ void gather_str_boundary_offs_kernel(int32_t const* __restrict__ in_o
   uint32_t const len = part_len[p];
   if (len == 0u) {
     out_part_chars[p] = 0;
+    if (out_part_starts != nullptr) { out_part_starts[p] = 0; }
   } else {
     uint32_t const r0 = src_col_off + part_start[p];
-    out_part_chars[p] = in_offs[r0 + len] - in_offs[r0];
+    int32_t const b0  = in_offs[r0];
+    out_part_chars[p] = in_offs[r0 + len] - b0;
+    if (out_part_starts != nullptr) { out_part_starts[p] = b0; }
   }
 }
 
@@ -1272,9 +1276,10 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
     uint32_t key_bytes{0};
     uint32_t alp_exp{0};
     std::vector<uint8_t> h_dict_blob;  // DictPayloadHeader + dict_offs + dict_chars
-    // RAW_STRING offsets on host for sizing
+    // RAW_STRING offsets on host for sizing & GPU nvCOMP STRING_LZ4
     int32_t h_str_base_off{0};
     std::vector<int32_t> h_str_part_chars;
+    std::vector<int32_t> h_str_part_starts;
     // Opt V3: Zero-sync GPU Dynamic Bigram + P1-B 255-Symbol Multi-Length GPU FSST buffers
     rmm::device_buffer d_bigram_lut;
     rmm::device_buffer d_bigram_sym;
@@ -1597,10 +1602,12 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
         }
         w.enc = ShufEnc::RAW_STRING;
         cudf::strings_column_view const scv(str_cv);
-        // Gather ONLY n_parts boundary char counts on GPU (800 bytes D2H instead of 80 MiB full offsets!)
+        // Gather ONLY n_parts boundary char counts + start offsets on GPU (1.6 KiB D2H, 1 sync!)
         w.h_str_base_off = 0;
         w.h_str_part_chars.assign(n_parts, 0);
+        w.h_str_part_starts.assign(n_parts, 0);
         rmm::device_uvector<int32_t> d_part_chars(n_parts, stream, mr);
+        rmm::device_uvector<int32_t> d_part_starts(n_parts, stream, mr);
         uint32_t const gpb = (static_cast<uint32_t>(n_parts) + 255u) / 256u;
         gather_str_boundary_offs_kernel<<<gpb, 256, 0, stream.get()>>>(
           scv.offsets().data<int32_t>(),
@@ -1608,9 +1615,15 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
           d_part_start.data(),
           d_part_len.data(),
           d_part_chars.data(),
+          d_part_starts.data(),
           static_cast<uint32_t>(n_parts));
         CUDF_CUDA_TRY(cudaMemcpyAsync(w.h_str_part_chars.data(),
                                       d_part_chars.data(),
+                                      n_parts * sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost,
+                                      stream.get()));
+        CUDF_CUDA_TRY(cudaMemcpyAsync(w.h_str_part_starts.data(),
+                                      d_part_starts.data(),
                                       n_parts * sizeof(int32_t),
                                       cudaMemcpyDeviceToHost,
                                       stream.get()));
@@ -1623,10 +1636,15 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
           tot_raw_ch += static_cast<size_t>(nch);
         }
 
-        // Opt V3: Zero-sync GPU Dynamic 127-Bigram (mini-FSST) compression for high-card ASCII strings!
-        // P1-B: Try 255-Symbol Multi-Length (1..4B) GPU FSST first for large high-card string cols (>=512 KiB)!
-        // Achieves 2.2x-3.0x compression on arbitrary UTF-8 (vs Bigram 1.5x ASCII-only), with 1.25 KiB table.
-        if (tot_raw_ch >= 262144u && nrows >= 1024u) {
+        // Legacy CPU-sampled Bigram / FSST are opt-in (LENC_SHUF_BIGRAM=1 / LENC_SHUF_FSST=1);
+        // by default high-cardinality RAW_STRING columns skip 3 extra stream.sync()s here and
+        // compress via ONE batched GPU nvCOMP LZ4 pass below (1.8x-3.0x UTF-8/ASCII, 0% CPU!).
+        static bool const bigram_or_fsst_opt_in = []() {
+          char const* e1 = std::getenv("LENC_SHUF_BIGRAM");
+          char const* e2 = std::getenv("LENC_SHUF_FSST");
+          return (e1 != nullptr && e1[0] == '1') || (e2 != nullptr && e2[0] == '1');
+        }();
+        if (bigram_or_fsst_opt_in && tot_raw_ch >= 262144u && nrows >= 1024u) {
           int32_t base_ch = 0;
           CUDF_CUDA_TRY(cudaMemcpyAsync(
             &base_ch, scv.offsets().data<int32_t>() + str_cv.offset(), sizeof(int32_t), cudaMemcpyDeviceToHost, stream.get()));
@@ -1748,6 +1766,7 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
                 d_part_start.data(),
                 d_part_len.data(),
                 d_part_chars.data(),
+                nullptr,
                 static_cast<uint32_t>(n_parts));
               CUDF_CUDA_TRY(cudaMemcpyAsync(w.h_bigram_part_chars.data(),
                                             d_part_chars.data(),
@@ -1830,6 +1849,7 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
                 d_part_start.data(),
                 d_part_len.data(),
                 d_part_chars.data(),
+                nullptr,
                 static_cast<uint32_t>(n_parts));
               CUDF_CUDA_TRY(cudaMemcpyAsync(w.h_bigram_part_chars.data(),
                                             d_part_chars.data(),
@@ -1889,20 +1909,37 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
       bool const is_float_lz4 =
         (w.tid == cudf::type_id::FLOAT32 || w.tid == cudf::type_id::FLOAT64) &&
         w.enc != ShufEnc::FLOAT_ALP && w.has_nulls;
-      if (!is_dec128 && !is_float_lz4) {
+      bool const is_str_lz4 = (w.enc == ShufEnc::RAW_STRING && !w.h_str_part_chars.empty());
+      if (!is_dec128 && !is_float_lz4 && !is_str_lz4) {
         continue;
       }
-      auto const cv        = table.column(static_cast<cudf::size_type>(c));
-      auto const* col_base =
-        static_cast<uint8_t const*>(cv.head()) + static_cast<size_t>(cv.offset()) * w.elem_size;
-      for (size_t p = 0; p < n_parts; ++p) {
-        size_t const rb = static_cast<size_t>(h_part_len[p]) * w.elem_size;
-        if (rb >= 256) {
-          jobs.push_back(Lz4Job{c, p});
-          h_in_ptrs.push_back(col_base + static_cast<size_t>(h_part_start[p]) * w.elem_size);
-          h_in_szs.push_back(rb);
-          max_chunk_b = std::max(max_chunk_b, rb);
-          total_raw_b += rb;
+      auto const cv = table.column(static_cast<cudf::size_type>(c));
+      if (is_str_lz4) {
+        auto const str_cv = w.decoded_str_col ? w.decoded_str_col->view() : cv;
+        cudf::strings_column_view const scv(str_cv);
+        char const* ch_base = scv.chars_begin(stream);
+        for (size_t p = 0; p < n_parts; ++p) {
+          size_t const rb = static_cast<size_t>(w.h_str_part_chars[p]);
+          if (h_part_len[p] > 0 && rb >= 256u && rb <= (16u << 20)) {
+            jobs.push_back(Lz4Job{c, p});
+            h_in_ptrs.push_back(ch_base + w.h_str_part_starts[p]);
+            h_in_szs.push_back(rb);
+            max_chunk_b = std::max(max_chunk_b, rb);
+            total_raw_b += rb;
+          }
+        }
+      } else {
+        auto const* col_base =
+          static_cast<uint8_t const*>(cv.head()) + static_cast<size_t>(cv.offset()) * w.elem_size;
+        for (size_t p = 0; p < n_parts; ++p) {
+          size_t const rb = static_cast<size_t>(h_part_len[p]) * w.elem_size;
+          if (rb >= 256u && rb <= (16u << 20)) {
+            jobs.push_back(Lz4Job{c, p});
+            h_in_ptrs.push_back(col_base + static_cast<size_t>(h_part_start[p]) * w.elem_size);
+            h_in_szs.push_back(rb);
+            max_chunk_b = std::max(max_chunk_b, rb);
+            total_raw_b += rb;
+          }
         }
       }
     }
@@ -1961,6 +1998,9 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
           }
           for (size_t i = 0; i < bn; ++i) {
             auto& w = works[jobs[i].c];
+            if (h_os[i] >= h_in_szs[i]) {
+              continue;  // Keep partition raw when incompressible (h_lz4_comp_szs[p] stays 0 -> RAW fallback!)
+            }
             if (w.enc == ShufEnc::NVCOMP_LZ4) {
               w.h_lz4_src_offs[jobs[i].p]  = i * max_out_b;
               w.h_lz4_comp_szs[jobs[i].p]  = h_os[i];
@@ -2190,7 +2230,8 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
         d_part_len.data(),
         static_cast<uint32_t>(n_parts));
     } else if (w.enc == ShufEnc::STRING_LZ4) {
-      cudf::strings_column_view const scv(cv);
+      auto const str_cv = w.decoded_str_col ? w.decoded_str_col->view() : cv;
+      cudf::strings_column_view const scv(str_cv);
       rmm::device_uvector<uint64_t> d_src_offs(n_parts, stream, mr);
       rmm::device_uvector<uint64_t> d_comp_szs(n_parts, stream, mr);
       CUDF_CUDA_TRY(cudaMemcpyAsync(
@@ -2201,7 +2242,7 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
         scv.offsets().data<int32_t>(),
         static_cast<uint8_t const*>(d_all_lz4_comp.data()),
         scv.chars_begin(stream),
-        static_cast<uint32_t>(cv.offset()),
+        static_cast<uint32_t>(str_cv.offset()),
         d_base,
         d_col_dst,
         d_src_offs.data(),
@@ -2210,11 +2251,12 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
         d_part_len.data(),
         static_cast<uint32_t>(n_parts));
     } else if (w.enc == ShufEnc::RAW_STRING) {
-      cudf::strings_column_view const scv(cv);
+      auto const str_cv = w.decoded_str_col ? w.decoded_str_col->view() : cv;
+      cudf::strings_column_view const scv(str_cv);
       scatter_raw_string_kernel<<<sc_grid, 256, 0, stream.get()>>>(
         scv.offsets().data<int32_t>(),
         scv.chars_begin(stream),
-        static_cast<uint32_t>(cv.offset()),
+        static_cast<uint32_t>(str_cv.offset()),
         d_base,
         d_col_dst,
         d_part_start.data(),

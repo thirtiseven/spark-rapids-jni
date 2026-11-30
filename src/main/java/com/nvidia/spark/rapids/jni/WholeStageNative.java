@@ -142,14 +142,28 @@ public final class WholeStageNative {
     return new Program(compileProgramNative(bodyCudaSrc, kernelName, preambleFlags));
   }
 
+  private static final int MAX_DRIVER_PTX_CACHE = 2048;
+  private static final java.util.concurrent.ConcurrentHashMap<String, byte[]> DRIVER_PTX_CACHE =
+      new java.util.concurrent.ConcurrentHashMap<>();
+
   /**
-   * Pure-CPU NVRTC compilation to arch-independent PTX (default compute_75). Safe on CPU-only
-   * Spark Drivers (no GPU / CUDA driver required). Returns null if native compile is unavailable.
+   * Pure-CPU NVRTC compilation to arch-independent PTX (default compute_75), cached in memory on
+   * the Spark Driver so repeated/warm query executions incur 0 ms compilation overhead.
+   * Safe on CPU-only Spark Drivers (no GPU / CUDA driver required). Returns null on failure.
    */
   public static byte[] tryCompileToPtxCpuOnly(
       String bodyCudaSrc, String kernelName, int preambleFlags) {
+    String key = preambleFlags + ":" + kernelName + ":" + bodyCudaSrc;
+    byte[] cached = DRIVER_PTX_CACHE.get(key);
+    if (cached != null) {
+      return cached;
+    }
     try {
-      return compileToPtxCpuOnlyNative(bodyCudaSrc, kernelName, preambleFlags, "compute_75");
+      byte[] ptx = compileToPtxCpuOnlyNative(bodyCudaSrc, kernelName, preambleFlags, "compute_75");
+      if (ptx != null && ptx.length > 0 && DRIVER_PTX_CACHE.size() < MAX_DRIVER_PTX_CACHE) {
+        DRIVER_PTX_CACHE.putIfAbsent(key, ptx);
+      }
+      return ptx;
     } catch (Throwable t) {
       return null;
     }
