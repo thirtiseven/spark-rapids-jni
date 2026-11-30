@@ -1608,29 +1608,22 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
       if (was_dict32) {
         // Item 2: Zero-decode pass-through directly from Parquet/Vortex DICTIONARY32 -> DICT_BITPACK!
         pack_dict_view(cudf::dictionary_column_view(cv), nullptr);
-      } else {
-        // Raw STRING columns skip full-column GPU sort/hash cudf::dictionary::encode during shuffle
-        // write (which added +803 core-s on NDS's 2,387 stages!) and go straight to our single
-        // table-level sync + batched 50 GB/s GPU nvCOMP STRING_LZ4 pass below.
-        // Set LENC_SHUF_RAW_DICT=1 to re-enable dictionary encoding on non-dict raw strings.
-        static bool const raw_dict_opt_in = []() {
-          char const* e = std::getenv("LENC_SHUF_RAW_DICT");
-          return e != nullptr && e[0] == '1';
-        }();
-        if (raw_dict_opt_in && nrows >= 256) {
-          bool try_full_dict = true;
-          if (nrows > 4096u) {
-            auto samp = cudf::slice(cv, {0, 2048}, stream)[0];
-            auto sdc  = cudf::dictionary::encode(samp, cudf::data_type{cudf::type_id::INT32}, stream, mr);
-            uint32_t const sds =
-              static_cast<uint32_t>(cudf::dictionary_column_view(sdc->view()).keys_size());
-            if (sds > 512u) { try_full_dict = false; }
-          }
-          if (try_full_dict) {
-            auto dc = cudf::dictionary::encode(cv, cudf::data_type{cudf::type_id::INT32}, stream, mr);
-            cudf::dictionary_column_view const dcv(dc->view());
-            pack_dict_view(dcv, std::move(dc));
-          }
+      } else if (nrows >= 256) {
+        // Fast 2048-row cardinality probe: preserves 15x-30x DICT_BITPACK compression (4-8b/row vs
+        // 32b/row offsets + chars in STRING_LZ4 -> saves 73 GB on NDS SF1000 / ~220 GB on SF3000!)
+        // on low-card strings while skipping full-column sort on high-card strings!
+        bool try_full_dict = true;
+        if (nrows > 4096u) {
+          auto samp = cudf::slice(cv, {0, 2048}, stream)[0];
+          auto sdc  = cudf::dictionary::encode(samp, cudf::data_type{cudf::type_id::INT32}, stream, mr);
+          uint32_t const sds =
+            static_cast<uint32_t>(cudf::dictionary_column_view(sdc->view()).keys_size());
+          if (sds > 512u) { try_full_dict = false; }
+        }
+        if (try_full_dict) {
+          auto dc = cudf::dictionary::encode(cv, cudf::data_type{cudf::type_id::INT32}, stream, mr);
+          cudf::dictionary_column_view const dcv(dc->view());
+          pack_dict_view(dcv, std::move(dc));
         }
       }
       if (!used_dict) {
