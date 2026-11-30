@@ -972,6 +972,30 @@ __device__ __forceinline__ int32_t decode_for256_i32_at(uint8_t const* d_pay,
   return static_cast<int32_t>(base + static_cast<int64_t>(val & mask));
 }
 
+__global__ void gather_slice_str_lz4_meta_kernel(int32_t const* __restrict__ d_oo,
+                                                 uint8_t const* __restrict__ d_data,
+                                                 DecodeSliceTask const* __restrict__ tasks,
+                                                 uint32_t ntk,
+                                                 bool need_uncomp_ch,
+                                                 int32_t* __restrict__ out_dst_ch,
+                                                 int32_t* __restrict__ out_uncomp_ch)
+{
+  uint32_t const i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= ntk) { return; }
+  DecodeSliceTask const tk = tasks[i];
+  if (tk.encoding == static_cast<uint8_t>(ShufEnc::STRING_LZ4)) {
+    out_dst_ch[i] = d_oo[tk.out_row_off];
+    if (need_uncomp_ch) {
+      uint8_t const* p = d_data + tk.payload_off + static_cast<size_t>(tk.num_rows) * sizeof(int32_t);
+      out_uncomp_ch[i] = static_cast<int32_t>(static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                                              (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24));
+    }
+  } else {
+    out_dst_ch[i] = 0;
+    if (need_uncomp_ch) { out_uncomp_ch[i] = 0; }
+  }
+}
+
 __global__ void batched_decode_str_lens_kernel(uint8_t const* __restrict__ d_data,
                                                DecodeSliceTask const* __restrict__ tasks,
                                                uint32_t num_tasks,
@@ -1584,21 +1608,29 @@ std::pair<rmm::device_buffer, rmm::device_buffer> split_and_encode_shuffle_to_de
       if (was_dict32) {
         // Item 2: Zero-decode pass-through directly from Parquet/Vortex DICTIONARY32 -> DICT_BITPACK!
         pack_dict_view(cudf::dictionary_column_view(cv), nullptr);
-      } else if (nrows >= 256) {
-        // Fast 2048-row cardinality probe: skips wasted full-column GPU sort/hash on
-        // high-cardinality strings (c_name/c_address/c_phone/c_comment/l_comment)!
-        bool try_full_dict = true;
-        if (nrows > 4096u) {
-          auto samp = cudf::slice(cv, {0, 2048}, stream)[0];
-          auto sdc  = cudf::dictionary::encode(samp, cudf::data_type{cudf::type_id::INT32}, stream, mr);
-          uint32_t const sds =
-            static_cast<uint32_t>(cudf::dictionary_column_view(sdc->view()).keys_size());
-          if (sds > 512u) { try_full_dict = false; }
-        }
-        if (try_full_dict) {
-          auto dc = cudf::dictionary::encode(cv, cudf::data_type{cudf::type_id::INT32}, stream, mr);
-          cudf::dictionary_column_view const dcv(dc->view());
-          pack_dict_view(dcv, std::move(dc));
+      } else {
+        // Raw STRING columns skip full-column GPU sort/hash cudf::dictionary::encode during shuffle
+        // write (which added +803 core-s on NDS's 2,387 stages!) and go straight to our single
+        // table-level sync + batched 50 GB/s GPU nvCOMP STRING_LZ4 pass below.
+        // Set LENC_SHUF_RAW_DICT=1 to re-enable dictionary encoding on non-dict raw strings.
+        static bool const raw_dict_opt_in = []() {
+          char const* e = std::getenv("LENC_SHUF_RAW_DICT");
+          return e != nullptr && e[0] == '1';
+        }();
+        if (raw_dict_opt_in && nrows >= 256) {
+          bool try_full_dict = true;
+          if (nrows > 4096u) {
+            auto samp = cudf::slice(cv, {0, 2048}, stream)[0];
+            auto sdc  = cudf::dictionary::encode(samp, cudf::data_type{cudf::type_id::INT32}, stream, mr);
+            uint32_t const sds =
+              static_cast<uint32_t>(cudf::dictionary_column_view(sdc->view()).keys_size());
+            if (sds > 512u) { try_full_dict = false; }
+          }
+          if (try_full_dict) {
+            auto dc = cudf::dictionary::encode(cv, cudf::data_type{cudf::type_id::INT32}, stream, mr);
+            cudf::dictionary_column_view const dcv(dc->view());
+            pack_dict_view(dcv, std::move(dc));
+          }
         }
       }
       if (!used_dict) {
@@ -2430,26 +2462,32 @@ static std::unique_ptr<cudf::table> assemble_and_decode_shuffle_impl(
           if (tk.encoding == static_cast<uint8_t>(ShufEnc::STRING_LZ4)) { any_str_lz4 = true; break; }
         }
         if (any_str_lz4) {
-          // Copy slice starting char offsets from d_oo (and 4B uncomp_ch from d_data if h_data==nullptr!)
+          // Single GPU gather + 1 bulk D2H (eliminates O(ntk) 4-byte PCIe cudaMemcpyAsync calls!)
           std::vector<int32_t> h_slice_dst_ch(ntk, 0);
           std::vector<int32_t> h_slice_uncomp_ch(ntk, 0);
-          for (size_t i = 0; i < ntk; ++i) {
-            auto const& tk = col_tasks[c][i];
-            if (tk.encoding == static_cast<uint8_t>(ShufEnc::STRING_LZ4)) {
-              CUDF_CUDA_TRY(cudaMemcpyAsync(&h_slice_dst_ch[i],
-                                            d_oo + tk.out_row_off,
-                                            sizeof(int32_t),
-                                            cudaMemcpyDeviceToHost,
-                                            stream.get()));
-              if (h_data == nullptr) {
-                CUDF_CUDA_TRY(cudaMemcpyAsync(
-                  &h_slice_uncomp_ch[i],
-                  d_data + tk.payload_off + static_cast<size_t>(tk.num_rows) * sizeof(int32_t),
-                  sizeof(int32_t),
-                  cudaMemcpyDeviceToHost,
-                  stream.get()));
-              }
-            }
+          bool const need_uncomp = (h_data == nullptr);
+          rmm::device_uvector<int32_t> d_slice_dst_ch(ntk, stream, mr);
+          rmm::device_uvector<int32_t> d_slice_uncomp_ch(need_uncomp ? ntk : 1u, stream, mr);
+          uint32_t const g_sl = (ntk + 255u) / 256u;
+          gather_slice_str_lz4_meta_kernel<<<g_sl, 256, 0, stream.get()>>>(
+            d_oo,
+            d_data,
+            d_tasks.data(),
+            ntk,
+            need_uncomp,
+            d_slice_dst_ch.data(),
+            d_slice_uncomp_ch.data());
+          CUDF_CUDA_TRY(cudaMemcpyAsync(h_slice_dst_ch.data(),
+                                        d_slice_dst_ch.data(),
+                                        ntk * sizeof(int32_t),
+                                        cudaMemcpyDeviceToHost,
+                                        stream.get()));
+          if (need_uncomp) {
+            CUDF_CUDA_TRY(cudaMemcpyAsync(h_slice_uncomp_ch.data(),
+                                          d_slice_uncomp_ch.data(),
+                                          ntk * sizeof(int32_t),
+                                          cudaMemcpyDeviceToHost,
+                                          stream.get()));
           }
           stream.sync();
           auto* out_ch_u8 = static_cast<uint8_t*>(out_ch.data());
